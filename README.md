@@ -4,7 +4,7 @@
 ![License](https://img.shields.io/badge/license-Educational-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 
-I created this tool because I wanted to see how far I could push 802.11 frame injection using low-level C and Linux kernel optimizations. It's built to be fast, multi-threaded, and extremely aggressive.
+I created this tool because I wanted to see how far I could push 802.11 frame injection using low-level C and Linux kernel optimizations. It's built to be fast, multi-threaded, and aggressive.
 
 ---
 
