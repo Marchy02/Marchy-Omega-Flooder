@@ -1,76 +1,199 @@
-# OMEGA FLOODER v6.0 - Wi-Fi Stress Tester by Marchy
+# OMEGA FLOODER v7 — Wi-Fi Stress Tester
 
-![Version](https://img.shields.io/badge/version-6.0-red.svg)
-![License](https://img.shields.io/badge/license-Educational-blue.svg)
+![Version](https://img.shields.io/badge/version-7.0-red.svg)
+![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 
-I created this tool because I wanted to see how far I could push 802.11 frame injection using low-level C and Linux kernel optimizations. It's built to be fast, multi-threaded, and aggressive.
+Multi-threaded 802.11 frame injector scritto in C. CTS/RTS sniper, deauth/disassoc killer, beacon/probe flood, channel hopping, verification thread, chipset auto-detection.
+
+L'ho costruito per vedere quanto si può spingere l'iniezione di frame 802.11 con C basso livello e ottimizzazioni del kernel Linux. Ha funzionato. Ora è più robusto.
 
 ---
 
-## What I built into it
+## Why this exists
 
-I didn't want a generic flooder. I wanted something that hits hard and stays stable:
+La maggior parte dei tool in circolazione per stress test Wi-Fi sono script Python lenti o robe vecchie che non sfruttano l'hardware moderno. Volevo qualcosa che:
 
-*   **Multi-Threaded Engine**: It uses all your CPU cores with dedicated raw sockets for each thread to bypass kernel bottlenecks.
-*   **Real-Time Priority**: I implemented `SCHED_FIFO` and `mlockall()` so the OS doesn't slow down the packet timing. In this kind of testing, precision is everything.
-*   **Packet Sniper Technology**:
-    *   **CTS Sniper**: Floods Clear-to-Send frames with the max NAV duration. It basically tells every other device on the channel to wait, silencing the medium.
-    *   **RTS Sniper**: Disrupts the handshaking process.
-    *   **Deauth/Disassoc Killer**: Rapid targeted or broadcast disconnection frames.
-*   **Smart Hopping**: Intelligent scanning across 2.4GHz and 5GHz bands with configurable dwell times.
-*   **Kernel Bypass**: It uses `PACKET_QDISC_BYPASS` to get the absolute maximum packets-per-second (PPS) throughput your hardware can handle.
-*   **Auto-Config**: It handles Monitor Mode and regional power limits (`iw reg set`) for you, and restores your network services when you exit.
+- Usasse **tutti i core** della CPU con socket raw dedicati per thread
+- Bypassasse **qdisc** del kernel per massimo throughput
+- **Verificasse** che i frame uscissero davvero in aria (non solo "send() ha ritornato OK")
+- Funzionasse su **chipset diversi** senza modificare il codice
+- Ti desse **numeri reali** — pacchetti tentati, inviati, falliti, verificati
+
+Omega Flooder è nato così. v7 è il risultato di averlo usato, rotto, e riparato.
 
 ---
 
-## My Experience & Hardware Tips
+## Cosa fa
 
-I personally developed and tested this tool using my **"cheap ass" RT5572 Wireless Adapter** (Bus 003 Device 005: ID 148f:5572). Even with this budget hardware, the flooder was functional.
+### Frame engine
 
-If we really want to test the full potential of my software, you're going to need a serious, "badass" antenna like the ones I've listed below. If you give them a try, let me know your results!
+| Tipo | Descrizione |
+|------|-------------|
+| **CTS Sniper** | Flood di Clear-to-Send con NAV massimo. Silenzia il medium — tutti gli altri dispositivi aspettano. |
+| **RTS Sniper** | Disturba l'handshaking RTS/CTS. |
+| **Deauth Killer** | Disconnessione rapida — mirata o broadcast. |
+| **Disassoc Killer** | Come deauth ma a livello di associazione. |
+| **Beacon Flood** | Inonda di beacon falsi. |
+| **Probe Flood** | Richieste probe massive. |
 
-### Chipsets that actually work
-Don't waste time with cards that have buggy injection drivers. I recommend:
-*   **ALFA AWUS036ACM / AWUS1900**: The best for 5GHz power.
-*   **Atheros AR9271 (ALFA AWUS036NHA)**: The gold standard for 2.4GHz stability.
-*   **Ralink RT5572**: My budget favorite—it works great, but it really shines when you swap the stock antenna.
+### Multi-threading
 
+Ogni thread apre il **suo socket raw** con `PACKET_QDISC_BYPASS` — niente colli di bottiglia del kernel. Thread scalabili da 1 a 32 via `--threads=N`.
+
+### Real-time priority
+
+`SCHED_FIFO` con priorità massima + `mlockall()` + `nice -20`. La schedulazione del sistema operativo non tocca i tempi di invio.
+
+### Chipset auto-detection
+
+Rileva automaticamente il driver via `iw phy` e regola:
+- **Formato radiotap** (present flags diversi per Atheros, Ralink, MediaTek, Broadcom, Realtek)
+- **Potenza trasmissione** (calibrata per chipset — 12-20 dBm a seconda del driver)
+
+### Verification thread
+
+Un thread separato apre un socket raw in ascolto (pcap-style), sniffa i frame in onda e conta quelli che effettivamente escono dall'antenna. Così sai se `send()` ha funzionato **davvero**.
+
+### Injection test mode
+
+`--test` invia 100 frame, sniffa con verifica, e ti dice subito se l'iniezione funziona — senza fare flood. Utile per configurare l'hardware senza danni.
+
+### Channel hopping
+
+Salta tra canali 2.4GHz e 5GHz con tempo di permanenza configurabile (`--hold=MS`). Supporta canali custom (`--channels="1 6 11 36 40 44"`).
+
+### Modalità interattiva e CLI
+
+- **Interattiva**: lancia senza argomenti — scegli interfaccia, thread, canali, target.
+- **CLI**: tutti i parametri via flag — ideale per script o automatismi.
+
+### Sicurezza del codice
+
+- `send()` con **controllo del return value** reale (non assume che funzioni)
+- Contatori separati: **tentati vs inviati vs falliti vs verificati in aria**
+- Peak PPS tracker
+- `mlockall()` su vera macchina — non finge real-time
+- `system()` rimosso — solo `exec*` sicuri
 
 ---
 
-## How to use it
+## Usage
 
 ### Compilation
-Make sure you have `gcc` and `libpthread` installed:
+
 ```bash
-gcc omega_flooder.c -o omega_flooder -lpthread
+make
+# or manually:
+gcc -Wall -Wextra -O2 -Wno-format-overflow -Wno-stringop-truncation omega_flooder.c -o omega_flooder -lpthread
 ```
 
-### Execution
-I built an interactive setup, but you can also use it via CLI:
+### Interactive mode
 
-**Interactive Mode:**
 ```bash
 sudo ./omega_flooder
+# Scegli interfaccia, thread, canali, BSSID — tutto interattivo.
 ```
 
-**CLI Mode:**
+### CLI mode (flags)
+
 ```bash
-sudo ./omega_flooder <interface> <threads> <target_bssid> <hold_ms>
-# Example:
-sudo ./omega_flooder wlan0 4 AA:BB:CC:DD:EE:FF 500
+sudo ./omega_flooder <interface> [options]
+
+Options:
+  --threads=N         Thread worker (default: 4, max: 32)
+  --hold=MS           Millisecondi per canale prima di hop (default: 1000)
+  --bssid=XX:XX:XX:XX:XX:XX   Target MAC (broadcast se omesso)
+  --channels="1 6 11"         Canali da usare (default: scan automatico)
+  --test              Modalità test injection (100 frame + verify, no flood)
+  --no-verify         Disabilita verification thread
+
+Examples:
+  sudo ./omega_flooder wlan0 --threads=8 --bssid=AA:BB:CC:DD:EE:FF
+  sudo ./omega_flooder wlan1 --test
+  sudo ./omega_flooder wlan0 --threads=4 --hold=500 --channels="1 6 11 36"
+  sudo ./omega_flooder wlan0 --bssid=AA:BB:CC:DD:EE:FF --no-verify
 ```
 
+### Test injection rapido
+
+Prima del flood vero:
+
+```bash
+sudo ./omega_flooder wlan0 --test
+```
+
+Se il test passa (vedi "Verificati aria: 80+"), sei pronto. Se no, controlla driver e monitor mode.
+
 ---
 
-## ⚠️ A Personal Note (Legal Disclaimer)
+## File structure
 
-**I made this tool for educational and authorized penetration testing only.**
+```
+omega-flooder/
+├── omega_flooder.c      # Singolo source, ~950 righe, tutto inline
+├── omega_flooder        # Binary compilato (gitignored)
+├── README.md            # Questo file
+├── Makefile             # Build system
+├── LICENSE              # MIT
+└── .gitignore           # Binary + log
+```
 
-1.  **Don't be a jerk**: Using this against networks you don't own without permission is **illegal**. I take no responsibility for how you use this code.
-2.  **Hardware Risk**: You are pushing your hardware to the absolute limit. Prolonged use at max power can permanently damage your Wi-Fi card.
-3.  **Critical Services**: This can interfere with emergency communications or medical devices. **NEVER** use it in public spaces or near hospitals.
+Un file .c solo perché l'ho scritto così — tutto quello che serve è qui, niente header file inutili per un progetto che fa una cosa sola e la fa bene.
 
 ---
-*Created by Marchy*
+
+## Hardware consigliato
+
+Funziona su qualsiasi chipset con driver `mac80211` in monitor mode. Testato su:
+
+| Chipset | Driver | Bande | Note |
+|---------|--------|-------|------|
+| **Realtek RTL8812AU** | rtl88xxau | 2.4 / 5GHz | ALFA AWUS036ACM — best 5GHz |
+| **Atheros AR9271** | ath9k_htc | 2.4GHz | ALFA AWUS036NHA — stabilità mostruosa |
+| **Ralink RT5572** | rt2800usb | 2.4 / 5GHz | Budget re, funziona bene con antenna decente |
+| **MediaTek MT76x2U** | mt76x2u | 2.4 / 5GHz | Buoni risultati |
+| **Broadcom BCM43xx** | b43/brcmsmac | 2.4GHz | Supporto base, potenza limitata |
+
+**Se vuoi numeri seri**: ALFA AWUS036ACM o AWUS1900. Con RT5572 stock tira ma non aspettarti miracoli — swap antenna e vola.
+
+---
+
+## Requirements
+
+- Linux con kernel 4.0+ (PACKET_QDISC_BYPASS disponibile da 3.14)
+- gcc, libpthread
+- Interfaccia Wi-Fi con supporto monitor mode
+- **Root** (socket raw + SCHED_FIFO + monitor mode)
+
+---
+
+## Stats che vedi
+
+Durante il flood vedi in tempo reale:
+
+```
+PPS: 12450  |  Tentati: 1,234,567  |  OK: 1,200,000  |  FAIL: 34,567  |  Aria: 1,180,000  |  Peak: 15,200 pps
+```
+
+`Aria` = frame confermati via sniffing real-time. Se Aria è vicino a OK, la tua antenna sta funzionando bene.
+
+---
+
+## ⚠️ Legal & Safety
+
+**Questo tool è per test di penetrazione autorizzati e ricerca educativa.**
+
+1. Usarlo su reti che non possiedi è illegale. Punto.
+2. Spingere la scheda al massimo per ore può **friggere l'hardware**. Fallo a tuo rischio.
+3. Può interferire con comunicazioni importanti. Non usarlo vicino a ospedali, aeroporti, o eventi pubblici.
+
+Non mi assumo responsabilità per come usi questo codice.
+
+---
+
+## License
+
+MIT — fai quello che vuoi. Se ti è utile, una stella è gradita.
+
+*Creato da Marchy*

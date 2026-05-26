@@ -1,3 +1,9 @@
-# Log files
-omega_flooder.log
+# Binary
+omega_flooder
 
+# Log files
+*.log
+
+# Editor temp files
+*~
+*.swp
