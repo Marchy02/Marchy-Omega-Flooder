@@ -1,5 +1,5 @@
 CC      = gcc
-CFLAGS  = -Wall -Wextra -O2 -Wno-format-overflow -Wno-stringop-truncation
+CFLAGS  = -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2
 LDFLAGS = -lpthread
 TARGET  = omega_flooder
 

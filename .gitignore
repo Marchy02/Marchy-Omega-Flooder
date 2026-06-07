@@ -4,6 +4,9 @@ omega_flooder
 # Log files
 *.log
 
+# Object files
+*.o
+
 # Editor temp files
 *~
 *.swp

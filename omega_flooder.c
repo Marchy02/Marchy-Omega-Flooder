@@ -21,6 +21,8 @@
 #include <dirent.h>
 #include <ctype.h>
 #include <sys/wait.h>
+#include <stdatomic.h>
+#include <regex.h>
 
 // ======================== CONFIG ========================
 #define MAX_THREADS           32
@@ -140,7 +142,7 @@ static void build_frames(void) {
 }
 
 // ======================== STATO ========================
-static volatile int running = 1;
+static volatile sig_atomic_t running = 1;
 static int g_num_threads = 4;
 static int g_hold_ms = 1000;
 static int g_channels[MAX_CHANNELS];
@@ -155,16 +157,17 @@ static volatile int g_verify = 1;
 static unsigned char g_discovered_bssids[MAX_DISCOVERED_BSSID][6];
 static int g_num_discovered = 0;
 
-// Stats aggregates (main thread writes, display reads)
-static volatile unsigned long long g_total_attempted = 0;
-static volatile unsigned long long g_total_sent = 0;
-static volatile unsigned long long g_total_errors = 0;
-static volatile unsigned long long g_verified_on_air = 0;
-static volatile unsigned long long g_verification_fails = 0;
-static volatile unsigned long long g_peak_pps = 0;
+// Stats aggregates: written by worker/aggregator threads, read by display.
+// Use C11 atomics for correct cross-thread visibility instead of volatile.
+static _Atomic unsigned long long g_total_attempted = 0;
+static _Atomic unsigned long long g_total_sent = 0;
+static _Atomic unsigned long long g_total_errors = 0;
+static _Atomic unsigned long long g_verified_on_air = 0;
+static _Atomic unsigned long long g_verification_fails = 0;
+static _Atomic unsigned long long g_peak_pps = 0;
 
 static FILE *g_log = NULL;
-static int g_sigint_count = 0;
+static volatile sig_atomic_t g_sigint_count = 0;
 static char g_driver_name[64] = "unknown";
 
 // ======================== UTILITY ========================
@@ -179,9 +182,11 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static void parse_mac(const char *s, unsigned char *out) {
-    sscanf(s, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
-           &out[0], &out[1], &out[2], &out[3], &out[4], &out[5]);
+// Returns 1 on a fully-parsed MAC, 0 otherwise (caller decides what to do).
+static int parse_mac(const char *s, unsigned char *out) {
+    int n = sscanf(s, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+                   &out[0], &out[1], &out[2], &out[3], &out[4], &out[5]);
+    return n == 6;
 }
 
 static void mac_str(const unsigned char *m, char *buf) {
@@ -189,11 +194,30 @@ static void mac_str(const unsigned char *m, char *buf) {
             m[0], m[1], m[2], m[3], m[4], m[5]);
 }
 
+// Validate an interface name before it is ever interpolated into a shell
+// command (set_monitor_mode/set_channel use system()). Anything outside the
+// allowlist could inject arbitrary commands, so we abort hard on a bad name.
+static void validate_ifname(const char *name) {
+    regex_t re;
+    if (regcomp(&re, "^[A-Za-z0-9_-]{1,15}$", REG_EXTENDED) != 0) {
+        fprintf(stderr, "\x1b[31m[!] regex interna fallita\x1b[0m\n");
+        exit(1);
+    }
+    int bad = regexec(&re, name, 0, NULL, 0);
+    regfree(&re);
+    if (bad) {
+        fprintf(stderr,
+                "\x1b[31m[!] Nome interfaccia non valido: '%s' "
+                "(ammessi solo [A-Za-z0-9_-], 1-15 char)\x1b[0m\n", name);
+        exit(1);
+    }
+}
+
 static float get_cpu_temp(void) {
     FILE *fp = fopen("/sys/class/thermal/thermal_zone0/temp", "r");
     if (!fp) return 0.0f;
     int t = 0;
-    fscanf(fp, "%d", &t);
+    if (fscanf(fp, "%d", &t) != 1) t = 0;
     fclose(fp);
     return t / 1000.0f;
 }
@@ -212,7 +236,8 @@ static const char *detect_driver(const char *ifname) {
     driver[0] = 0;
     while (fgets(line, sizeof(line), fp)) {
         if (strncmp(line, "DRIVER=", 7) == 0) {
-            strncpy(driver, line + 7, sizeof(driver) - 1);
+            // Precision bounds the copy so the result always fits driver[].
+            snprintf(driver, sizeof(driver), "%.*s", (int)sizeof(driver) - 1, line + 7);
             driver[strcspn(driver, "\n")] = 0;
             break;
         }
@@ -252,7 +277,7 @@ static int iface_exists(const char *name) {
     struct ifreq ifr;
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return 0;
-    strncpy(ifr.ifr_name, name, IFNAMSIZ);
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", name);
     int res = ioctl(s, SIOCGIFFLAGS, &ifr);
     close(s);
     return (res >= 0);
@@ -307,8 +332,9 @@ static int discover_bssids(void) {
                     if (temp_channels[i] == chan) { dup = 1; break; }
                 if (!dup) temp_channels[temp_count++] = chan;
             }
-            if (g_num_discovered < MAX_DISCOVERED_BSSID)
-                parse_mac(bssid, g_discovered_bssids[g_num_discovered++]);
+            if (g_num_discovered < MAX_DISCOVERED_BSSID &&
+                parse_mac(bssid, g_discovered_bssids[g_num_discovered]))
+                g_num_discovered++;
         }
     }
     pclose(fp);
@@ -368,9 +394,10 @@ static void apply_target(unsigned char *buf, int len, const unsigned char *mac) 
 // ======================== THREAD FLOODER ========================
 typedef struct {
     int tid;
-    unsigned long long local_attempted;
-    unsigned long long local_sent;
-    unsigned long long local_errors;
+    // Written by the worker thread, read by the aggregator in main: atomic.
+    _Atomic unsigned long long local_attempted;
+    _Atomic unsigned long long local_sent;
+    _Atomic unsigned long long local_errors;
 } thread_ctx_t;
 
 static void *flood_thread(void *arg) {
@@ -390,9 +417,14 @@ static void *flood_thread(void *arg) {
     }
 
     int one = 1;
-    setsockopt(sock, SOL_PACKET, PACKET_QDISC_BYPASS, &one, sizeof(one));
+    // Performance hints only: a failure here is non-fatal, just slower.
+    if (setsockopt(sock, SOL_PACKET, PACKET_QDISC_BYPASS, &one, sizeof(one)) < 0)
+        fprintf(stderr, "\x1b[33m[w] thread %d: PACKET_QDISC_BYPASS: %s\x1b[0m\n",
+                ctx->tid, strerror(errno));
     int sndbuf = SNDBUF_SIZE;
-    setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    if (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) < 0)
+        fprintf(stderr, "\x1b[33m[w] thread %d: SO_SNDBUF: %s\x1b[0m\n",
+                ctx->tid, strerror(errno));
 
     // Local frame buffer with pre-applied radiotap
     unsigned char bufs[FRAME_COUNT][512];
@@ -515,12 +547,15 @@ static void *verification_thread(void *arg) {
     }
 
     int rcvbuf = 4 * 1024 * 1024;
-    setsockopt(v_sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    if (setsockopt(v_sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) < 0)
+        fprintf(stderr, "\x1b[33m[w] verify: SO_RCVBUF: %s\x1b[0m\n", strerror(errno));
 
     struct timeval tv;
     tv.tv_sec = 0;
     tv.tv_usec = 100000;
-    setsockopt(v_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    // RCVTIMEO is required for the sampling loop to not block forever; warn loudly.
+    if (setsockopt(v_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
+        fprintf(stderr, "\x1b[33m[w] verify: SO_RCVTIMEO: %s\x1b[0m\n", strerror(errno));
 
     unsigned char buf[512];
     int consecutive_empty = 0;
@@ -539,7 +574,8 @@ static void *verification_thread(void *arg) {
             // Radiotap header length is at bytes 2-3
             if (len < 4) continue;
             int rt_len = buf[2] | (buf[3] << 8);
-            if (rt_len < 8 || rt_len > len) continue;
+            // rt_len == len would make wlan[0] read one byte past the data.
+            if (rt_len < 8 || rt_len >= len) continue;
 
             unsigned char *wlan = buf + rt_len;
             if (wlan[0] == 0xc0 || wlan[0] == 0xa0 ||
@@ -576,10 +612,11 @@ static int run_injection_test(const char *ifname) {
     sll.sll_family = AF_PACKET;
     sll.sll_ifindex = g_ifindex;
     sll.sll_protocol = 0;
-    bind(sock, (struct sockaddr *)&sll, sizeof(sll));
+    if (bind(sock, (struct sockaddr *)&sll, sizeof(sll)) < 0) { close(sock); die("test bind"); }
 
     int one = 1;
-    setsockopt(sock, SOL_PACKET, PACKET_QDISC_BYPASS, &one, sizeof(one));
+    if (setsockopt(sock, SOL_PACKET, PACKET_QDISC_BYPASS, &one, sizeof(one)) < 0)
+        fprintf(stderr, "\x1b[33m[w] test: PACKET_QDISC_BYPASS: %s\x1b[0m\n", strerror(errno));
 
     unsigned char buf[128];
     memcpy(buf, radiotap_buf, RADIOTAP_LEN);
@@ -609,7 +646,7 @@ static int run_injection_test(const char *ifname) {
     FILE *fp = popen(cmd, "r");
     int heard = 0;
     if (fp) {
-        fscanf(fp, "%d", &heard);
+        if (fscanf(fp, "%d", &heard) != 1) heard = 0;
         pclose(fp);
     }
 
@@ -654,7 +691,7 @@ static void *display_thread(void *arg) {
         unsigned long long d_attempt = g_total_attempted - prev_attempted;
         unsigned long long d_sent = g_total_sent - prev_sent;
         unsigned long long pps = d_sent;
-        if (pps > peak_pps) peak_pps = pps;
+        if (pps > peak_pps) { peak_pps = pps; g_peak_pps = peak_pps; }
 
         printf("\033[2J\033[H");
         printf("\x1b[36m\x1b[1m"
@@ -714,16 +751,16 @@ static void *display_thread(void *arg) {
 }
 
 // ======================== SIGNAL ========================
+// Async-signal-safe: only touch sig_atomic_t flags here. All cleanup, printing
+// and (on a 2nd Ctrl+C) the forced exit happen in the main thread run loop.
 static void signal_handler(int sig) {
     (void)sig;
     g_sigint_count++;
+    running = 0;
     if (g_sigint_count >= 2) {
-        printf("\n\x1b[31m[!] USCITA FORZATA.\x1b[0m\n");
-        set_monitor_mode(g_ifname, 0);
+        // _exit() is async-signal-safe; force-quit immediately without cleanup.
         _exit(1);
     }
-    running = 0;
-    printf("\n\x1b[33m[*] CTRL+C — Chiusura... (premi ancora per forzare)\x1b[0m\n");
 }
 
 // ======================== MAIN ========================
@@ -755,7 +792,11 @@ int main(int argc, char *argv[]) {
             if (tc > 0) g_num_channels = tc;
         }
         else if (argv[i][0] != '-') {
-            if (!g_ifname[0]) strncpy(g_ifname, argv[i], IFNAMSIZ - 1);
+            if (!g_ifname[0]) {
+                validate_ifname(argv[i]);  // reject before it can reach system()
+                strncpy(g_ifname, argv[i], IFNAMSIZ - 1);
+                g_ifname[IFNAMSIZ - 1] = '\0';
+            }
             else if (!bssid_str && strchr(argv[i], ':')) bssid_str = argv[i];
         }
     }
@@ -785,18 +826,22 @@ int main(int argc, char *argv[]) {
         pclose(fp);
         if (count == 0) die("Nessuna interfaccia wireless");
         printf("\x1b[33m[?] Scegli (1-%d): \x1b[0m", count);
-        int ch; scanf("%d", &ch); getchar();
+        int ch;
+        if (scanf("%d", &ch) != 1) { fprintf(stderr, "\x1b[31m[!] Input non valido.\x1b[0m\n"); return 1; }
+        getchar();
         if (ch < 1 || ch > count) return 1;
+        validate_ifname(list[ch - 1]);  // defensive: names come from `iw dev`
         strncpy(g_ifname, list[ch - 1], IFNAMSIZ - 1);
+        g_ifname[IFNAMSIZ - 1] = '\0';
 
         char buf[64];
         printf("\x1b[33m[?] Threads (default %d): \x1b[0m", g_num_threads);
-        fgets(buf, 63, stdin);
-        if (buf[0] != '\n') { int t = atoi(buf); if (t > 0 && t <= MAX_THREADS) g_num_threads = t; }
+        if (fgets(buf, sizeof(buf), stdin) && buf[0] != '\n') {
+            int t = atoi(buf); if (t > 0 && t <= MAX_THREADS) g_num_threads = t;
+        }
 
         printf("\x1b[33m[?] Canali (invio=auto, es: 1 6 11): \x1b[0m");
-        fgets(buf, 63, stdin);
-        if (buf[0] != '\n') {
+        if (fgets(buf, sizeof(buf), stdin) && buf[0] != '\n') {
             char *tok = strtok(buf, " ,\n");
             int tc = 0;
             while (tok && tc < MAX_CHANNELS) { int c = atoi(tok); if (c > 0) g_channels[tc++] = c; tok = strtok(NULL, " ,\n"); }
@@ -804,24 +849,30 @@ int main(int argc, char *argv[]) {
         }
 
         printf("\x1b[33m[?] BSSID target (invio=broadcast): \x1b[0m");
-        fgets(buf, 63, stdin);
-        buf[strcspn(buf, "\n")] = 0;
-        if (strlen(buf) > 10 && strchr(buf, ':')) bssid_str = strdup(buf);
+        if (fgets(buf, sizeof(buf), stdin)) {
+            buf[strcspn(buf, "\n")] = 0;
+            if (strlen(buf) > 10 && strchr(buf, ':')) bssid_str = strdup(buf);
+        }
     }
 
     if (!iface_exists(g_ifname)) die("Interfaccia non trovata");
 
-    if (bssid_str) { g_targeted = 1; parse_mac(bssid_str, g_target_bssid); }
+    if (bssid_str) {
+        if (parse_mac(bssid_str, g_target_bssid)) g_targeted = 1;
+        else fprintf(stderr, "\x1b[33m[w] BSSID '%s' non valido, uso broadcast\x1b[0m\n", bssid_str);
+    }
 
     const char *driver = detect_driver(g_ifname);
-    strncpy(g_driver_name, driver, sizeof(g_driver_name) - 1);
+    snprintf(g_driver_name, sizeof(g_driver_name), "%.*s",
+             (int)sizeof(g_driver_name) - 1, driver);
     init_radiotap(driver);
     build_frames();
 
     int tmp_sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (tmp_sock < 0) die("socket");
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
-    strncpy(ifr.ifr_name, g_ifname, IFNAMSIZ);
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", g_ifname);
     if (ioctl(tmp_sock, SIOCGIFINDEX, &ifr) < 0) die("ifindex");
     g_ifindex = ifr.ifr_ifindex;
     close(tmp_sock);
@@ -854,11 +905,15 @@ int main(int argc, char *argv[]) {
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
 
+    // Best-effort realtime tuning: warn (non-fatal) if the kernel refuses.
     struct sched_param sp;
     sp.sched_priority = sched_get_priority_max(SCHED_FIFO);
-    sched_setscheduler(0, SCHED_FIFO, &sp);
-    setpriority(PRIO_PROCESS, 0, -20);
-    mlockall(MCL_CURRENT | MCL_FUTURE);
+    if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0)
+        fprintf(stderr, "\x1b[33m[w] sched_setscheduler(SCHED_FIFO): %s\x1b[0m\n", strerror(errno));
+    if (setpriority(PRIO_PROCESS, 0, -20) < 0)
+        fprintf(stderr, "\x1b[33m[w] setpriority(-20): %s\x1b[0m\n", strerror(errno));
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) < 0)
+        fprintf(stderr, "\x1b[33m[w] mlockall: %s\x1b[0m\n", strerror(errno));
 
     g_log = fopen("omega_flooder.log", "a");
     if (g_log) {
