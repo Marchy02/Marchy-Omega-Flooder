@@ -105,15 +105,44 @@ Options:
   --hold=MS           Millisecondi per canale prima di hop (default: 1000)
   --bssid=XX:XX:XX:XX:XX:XX   Target MAC (broadcast se omesso)
   --channels="1 6 11"         Canali da usare (default: scan automatico)
-  --test              Modalità test injection (100 frame + verify, no flood)
-  --no-verify         Disabilita verification thread
+  --lock-channel      Resta sul canale del BSSID target (no hopping, max pps)
+  --allowlist=FILE    Limita discovery e targeting ai soli BSSID elencati
+                      (un MAC per riga, '#' per i commenti)
+  --test              Modalità test injection (200 frame + verify, no flood)
+  --no-verify         Disabilita verification/recon thread
+  -h, --help          Mostra l'aiuto ed esce (non richiede root)
 
 Examples:
-  sudo ./omega_flooder wlan0 --threads=8 --bssid=AA:BB:CC:DD:EE:FF
+  sudo ./omega_flooder wlan0 --threads=8 --bssid=AA:BB:CC:DD:EE:FF --lock-channel
   sudo ./omega_flooder wlan1 --test
   sudo ./omega_flooder wlan0 --threads=4 --hold=500 --channels="1 6 11 36"
   sudo ./omega_flooder wlan0 --bssid=AA:BB:CC:DD:EE:FF --no-verify
+  sudo ./omega_flooder wlan0 --allowlist=mio_lab.txt --bssid=AA:BB:CC:DD:EE:FF
 ```
+
+### Effectiveness contro un target
+
+Quando passi un singolo `--bssid`, il tool lavora in modo *mirato* (non un flood
+indiscriminato): invia deauth/disassoc in **entrambe le direzioni** (AP→client e
+client→AP), un deauth **broadcast** più un deauth **unicast per ogni client**
+scoperto, ai frame al rate base più robusto (1 Mbps). Con `--lock-channel` resta
+fisso sul canale del target per il massimo di pacchetti utili al secondo.
+
+### Recon / intelligence
+
+Il thread di ascolto, oltre a verificare i frame in aria, fa recon passivo:
+
+- **Client discovery**: impara i MAC dei client associati a ogni BSSID dai frame
+  802.11 (in aggiunta alla scoperta via `nmcli`).
+- **PMF / WPA3 detection**: legge l'IE RSN nei beacon/probe-response e mostra se
+  il Protected Management Frames è *capable* o *required* per ogni BSSID.
+- **RSSI per BSSID**: mostra il segnale (dBm) ricevuto da ogni AP.
+
+### Allowlist (scope)
+
+Con `--allowlist=FILE` la scoperta e il targeting sono ristretti ai soli BSSID
+elencati (un MAC per riga, `#` per i commenti). Tutto il resto viene ignorato:
+è la salvaguardia per restare sulla *tua* rete.
 
 ### Test injection rapido
 
@@ -131,13 +160,27 @@ Se il test passa (vedi "Verificati aria: 80+"), sei pronto. Se no, controlla dri
 
 ```
 omega-flooder/
-├── omega_flooder.c      # Singolo source, ~950 righe, tutto inline
+├── omega_flooder.c      # Singolo source, tool + helper testabili
 ├── omega_flooder        # Binary compilato (gitignored)
+├── tests/
+│   └── test_omega.c     # Unit test delle funzioni pure (make test)
+├── .github/workflows/
+│   └── ci.yml           # CI: make + make test ad ogni push
 ├── README.md            # Questo file
-├── Makefile             # Build system
+├── Makefile             # Build system (target: all, test, clean, install)
 ├── LICENSE              # MIT
 └── .gitignore           # Binary + log
 ```
+
+### Test
+
+```bash
+make test   # compila ed esegue gli unit test (no root, no hardware)
+```
+
+I test coprono le funzioni pure: `parse_mac`, `mac_str`, parsing delle RSN
+capabilities (PMF), parser dell'allowlist e lo stamping degli indirizzi 802.11
+per direzione (AP→client / client→AP).
 
 Un file .c solo perché l'ho scritto così — tutto quello che serve è qui, niente header file inutili per un progetto che fa una cosa sola e la fa bene.
 
@@ -189,6 +232,16 @@ PPS: 12450  |  Tentati: 1,234,567  |  OK: 1,200,000  |  FAIL: 34,567  |  Aria: 1
 3. Può interferire con comunicazioni importanti. Non usarlo vicino a ospedali, aeroporti, o eventi pubblici.
 
 Non mi assumo responsabilità per come usi questo codice.
+
+### Limite tecnico: PMF / WPA3
+
+Onestamente: il **deauth/disassoc è inefficace** contro gli AP che richiedono i
+*Protected Management Frames* (802.11w / PMF *required*) — cioè tutte le reti
+**WPA3** e le WPA2 con PMF obbligatorio. Quei frame di management sono protetti
+crittograficamente, quindi un deauth iniettato viene semplicemente ignorato dal
+client. Il tool rileva questa condizione leggendo l'IE RSN dei beacon e mostra
+chiaramente `PMF: required -> deauth INEFFICACE` per quel BSSID. Se vedi quel
+warning, l'attacco di deauth non funzionerà, ed è giusto così.
 
 ---
 
