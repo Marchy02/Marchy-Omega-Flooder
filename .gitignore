@@ -1,5 +1,6 @@
 # Binary
 omega_flooder
+tests/test_omega
 
 # Log files
 *.log
