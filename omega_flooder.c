@@ -479,7 +479,9 @@ static void set_channel(const char *ifname, int chan) {
 #ifndef OMEGA_TEST_BUILD
 // ======================== BSSID DISCOVERY ========================
 static int discover_bssids(void) {
-    g_num_discovered = 0;
+    // Do NOT reset g_num_discovered: a target seeded by main() (and any intel
+    // already learned passively) must survive discovery. New BSSIDs are deduped
+    // against what's already there below.
     FILE *fp = popen("nmcli -f BSSID,CHAN dev wifi 2>/dev/null | tail -n +2", "r");
     if (!fp) return 0;
 
@@ -504,8 +506,14 @@ static int discover_bssids(void) {
             }
             if (g_targeted && chan > 0 && mac_equal(parsed, g_target_bssid))
                 g_target_channel = chan;  // remember target's channel for lock
-            if (g_num_discovered < MAX_DISCOVERED_BSSID) {
+            // Dedup against anything already present (e.g. the seeded target or
+            // BSSIDs learned passively) before appending a fresh slot.
+            int already = 0;
+            for (int i = 0; i < g_num_discovered; i++)
+                if (mac_equal(g_discovered_bssids[i], parsed)) { already = 1; break; }
+            if (!already && g_num_discovered < MAX_DISCOVERED_BSSID) {
                 memcpy(g_discovered_bssids[g_num_discovered], parsed, 6);
+                memset(&g_intel[g_num_discovered], 0, sizeof(g_intel[g_num_discovered]));
                 g_num_discovered++;
             }
         }
@@ -531,6 +539,121 @@ static int discover_bssids(void) {
     return g_num_discovered;
 }
 #endif /* OMEGA_TEST_BUILD */
+
+// ======================== RECON / INTELLIGENCE ========================
+// These over-the-air parsers handle attacker-controlled bytes, so they are
+// always compiled (also into the test build) and exercised by unit tests.
+// Find (or create) the intel slot for a BSSID. Caller must hold g_intel_lock.
+// Returns index into g_intel[] / g_discovered_bssids[], or -1 if full.
+static int intel_index_for(const unsigned char *bssid) {
+    for (int i = 0; i < g_num_discovered; i++)
+        if (mac_equal(g_discovered_bssids[i], bssid)) return i;
+    if (g_num_discovered >= MAX_DISCOVERED_BSSID) return -1;
+    // Allowlist scoping also applies to passively-learned BSSIDs.
+    if (!allowlist_permits(bssid)) return -1;
+    int idx = g_num_discovered++;
+    memcpy(g_discovered_bssids[idx], bssid, 6);
+    memset(&g_intel[idx], 0, sizeof(g_intel[idx]));
+    return idx;
+}
+
+// Record a client MAC for a BSSID (deduped, capped). Caller holds g_intel_lock.
+static void intel_add_client(int idx, const unsigned char *client) {
+    if (idx < 0 || idx >= MAX_DISCOVERED_BSSID) return;
+    if (mac_is_broadcast(client)) return;
+    bssid_intel_t *it = &g_intel[idx];
+    for (int i = 0; i < it->num_clients; i++)
+        if (mac_equal(it->clients[i], client)) return;
+    if (it->num_clients >= MAX_CLIENTS_PER_BSSID) return;
+    memcpy(it->clients[it->num_clients++], client, 6);
+}
+
+// Walk a radiotap header and return the antenna-signal (dBm) field if present.
+// `cap` is the captured length of the whole frame. Returns 1 and writes *dbm on
+// success, 0 otherwise. Fully bounds-checked: never reads past `cap`.
+// Field order within radiotap follows the bit order of the present bitmap, with
+// each field aligned to its natural size. We only need the fields up to and
+// including bit5 (dBm antenna signal), so we walk: TSFT(b0,8,align8),
+// Flags(b1,1), Rate(b2,1), Channel(b3,4,align2), FHSS(b4,2,align2),
+// dBm signal(b5,1).
+static int radiotap_signal_dbm(const unsigned char *buf, int cap, int *dbm) {
+    if (cap < 8) return 0;
+    int rt_len = buf[2] | (buf[3] << 8);
+    if (rt_len < 8 || rt_len > cap) return 0;
+    unsigned int present = (unsigned int)buf[4] | ((unsigned int)buf[5] << 8) |
+                           ((unsigned int)buf[6] << 16) | ((unsigned int)buf[7] << 24);
+    int off = 8;
+    // Skip any extended present bitmaps (bit31 chains another 4 bytes).
+    unsigned int p = present;
+    while (p & 0x80000000u) {
+        if (off + 4 > rt_len) return 0;
+        p = (unsigned int)buf[off] | ((unsigned int)buf[off+1] << 8) |
+            ((unsigned int)buf[off+2] << 16) | ((unsigned int)buf[off+3] << 24);
+        off += 4;
+    }
+    // align() helper inline; advance `off` to a multiple of `a`.
+    #define RT_ALIGN(a) do { while (off % (a)) { if (off >= rt_len) return 0; off++; } } while (0)
+    if (present & (1u << 0)) { RT_ALIGN(8); off += 8; }   // TSFT
+    if (off > rt_len) return 0;
+    if (present & (1u << 1)) { off += 1; }                 // Flags
+    if (off > rt_len) return 0;
+    if (present & (1u << 2)) { off += 1; }                 // Rate
+    if (off > rt_len) return 0;
+    if (present & (1u << 3)) { RT_ALIGN(2); off += 4; }   // Channel (freq+flags)
+    if (off > rt_len) return 0;
+    if (present & (1u << 4)) { RT_ALIGN(2); off += 2; }   // FHSS
+    if (off > rt_len) return 0;
+    if (present & (1u << 5)) {                             // dBm antenna signal
+        if (off + 1 > rt_len) return 0;
+        if (dbm) *dbm = (signed char)buf[off];
+        #undef RT_ALIGN
+        return 1;
+    }
+    #undef RT_ALIGN
+    return 0;
+}
+
+// Parse a beacon/probe-response body for the DS-Parameter-Set IE (id=3) and
+// return the operating channel if present. `body` points at the fixed mgmt body
+// start (after the 24B header: timestamp(8)+interval(2)+caps(2)=12B fixed, then
+// IEs). `body_len` is the captured bytes available from there. Bounds-checked:
+// never reads past `body_len`. Returns the channel (1..255) or 0 if not found.
+static int parse_beacon_channel(const unsigned char *body, int body_len) {
+    int off = 12;  // skip timestamp + beacon interval + capability info
+    while (off + 2 <= body_len) {
+        unsigned char id  = body[off];
+        unsigned char len = body[off + 1];
+        if (off + 2 + len > body_len) break;  // IE overruns capture: stop
+        if (id == 3 && len >= 1)              // DS Parameter Set: 1-byte channel
+            return body[off + 2];
+        off += 2 + len;
+    }
+    return 0;
+}
+
+// Parse a beacon/probe-response body for the RSN IE and update PMF flags for the
+// given intel slot. `body` points at the fixed mgmt body start (after the 24B
+// header: timestamp(8)+interval(2)+caps(2) = 12B of fixed fields, then IEs).
+// `body_len` is the captured bytes available from there. Bounds-checked.
+// Caller holds g_intel_lock.
+static void parse_beacon_rsn(int idx, const unsigned char *body, int body_len) {
+    if (idx < 0) return;
+    int off = 12;  // skip timestamp + beacon interval + capability info
+    while (off + 2 <= body_len) {
+        unsigned char id  = body[off];
+        unsigned char len = body[off + 1];
+        if (off + 2 + len > body_len) break;  // IE overruns capture: stop
+        if (id == 48) {  // RSN IE (802.11i)
+            int mfpc = 0, mfpr = 0;
+            if (parse_rsn_capabilities(body + off + 2, len, &mfpc, &mfpr) == 0) {
+                g_intel[idx].pmf_capable  = mfpc;
+                g_intel[idx].pmf_required = mfpr;
+            }
+            g_intel[idx].rsn_seen = 1;
+        }
+        off += 2 + len;
+    }
+}
 
 #ifndef OMEGA_TEST_BUILD
 // ======================== APPLY TARGET ========================
@@ -765,101 +888,6 @@ static void *flood_thread(void *arg) {
     return NULL;
 }
 
-// ======================== RECON / INTELLIGENCE ========================
-// Find (or create) the intel slot for a BSSID. Caller must hold g_intel_lock.
-// Returns index into g_intel[] / g_discovered_bssids[], or -1 if full.
-static int intel_index_for(const unsigned char *bssid) {
-    for (int i = 0; i < g_num_discovered; i++)
-        if (mac_equal(g_discovered_bssids[i], bssid)) return i;
-    if (g_num_discovered >= MAX_DISCOVERED_BSSID) return -1;
-    // Allowlist scoping also applies to passively-learned BSSIDs.
-    if (!allowlist_permits(bssid)) return -1;
-    int idx = g_num_discovered++;
-    memcpy(g_discovered_bssids[idx], bssid, 6);
-    memset(&g_intel[idx], 0, sizeof(g_intel[idx]));
-    return idx;
-}
-
-// Record a client MAC for a BSSID (deduped, capped). Caller holds g_intel_lock.
-static void intel_add_client(int idx, const unsigned char *client) {
-    if (idx < 0 || idx >= MAX_DISCOVERED_BSSID) return;
-    if (mac_is_broadcast(client)) return;
-    bssid_intel_t *it = &g_intel[idx];
-    for (int i = 0; i < it->num_clients; i++)
-        if (mac_equal(it->clients[i], client)) return;
-    if (it->num_clients >= MAX_CLIENTS_PER_BSSID) return;
-    memcpy(it->clients[it->num_clients++], client, 6);
-}
-
-// Walk a radiotap header and return the antenna-signal (dBm) field if present.
-// `cap` is the captured length of the whole frame. Returns 1 and writes *dbm on
-// success, 0 otherwise. Fully bounds-checked: never reads past `cap`.
-// Field order within radiotap follows the bit order of the present bitmap, with
-// each field aligned to its natural size. We only need the fields up to and
-// including bit5 (dBm antenna signal), so we walk: TSFT(b0,8,align8),
-// Flags(b1,1), Rate(b2,1), Channel(b3,4,align2), FHSS(b4,2,align2),
-// dBm signal(b5,1).
-static int radiotap_signal_dbm(const unsigned char *buf, int cap, int *dbm) {
-    if (cap < 8) return 0;
-    int rt_len = buf[2] | (buf[3] << 8);
-    if (rt_len < 8 || rt_len > cap) return 0;
-    unsigned int present = (unsigned int)buf[4] | ((unsigned int)buf[5] << 8) |
-                           ((unsigned int)buf[6] << 16) | ((unsigned int)buf[7] << 24);
-    int off = 8;
-    // Skip any extended present bitmaps (bit31 chains another 4 bytes).
-    unsigned int p = present;
-    while (p & 0x80000000u) {
-        if (off + 4 > rt_len) return 0;
-        p = (unsigned int)buf[off] | ((unsigned int)buf[off+1] << 8) |
-            ((unsigned int)buf[off+2] << 16) | ((unsigned int)buf[off+3] << 24);
-        off += 4;
-    }
-    // align() helper inline; advance `off` to a multiple of `a`.
-    #define RT_ALIGN(a) do { while (off % (a)) { if (off >= rt_len) return 0; off++; } } while (0)
-    if (present & (1u << 0)) { RT_ALIGN(8); off += 8; }   // TSFT
-    if (off > rt_len) return 0;
-    if (present & (1u << 1)) { off += 1; }                 // Flags
-    if (off > rt_len) return 0;
-    if (present & (1u << 2)) { off += 1; }                 // Rate
-    if (off > rt_len) return 0;
-    if (present & (1u << 3)) { RT_ALIGN(2); off += 4; }   // Channel (freq+flags)
-    if (off > rt_len) return 0;
-    if (present & (1u << 4)) { RT_ALIGN(2); off += 2; }   // FHSS
-    if (off > rt_len) return 0;
-    if (present & (1u << 5)) {                             // dBm antenna signal
-        if (off + 1 > rt_len) return 0;
-        if (dbm) *dbm = (signed char)buf[off];
-        #undef RT_ALIGN
-        return 1;
-    }
-    #undef RT_ALIGN
-    return 0;
-}
-
-// Parse a beacon/probe-response body for the RSN IE and update PMF flags for the
-// given intel slot. `body` points at the fixed mgmt body start (after the 24B
-// header: timestamp(8)+interval(2)+caps(2) = 12B of fixed fields, then IEs).
-// `body_len` is the captured bytes available from there. Bounds-checked.
-// Caller holds g_intel_lock.
-static void parse_beacon_rsn(int idx, const unsigned char *body, int body_len) {
-    if (idx < 0) return;
-    int off = 12;  // skip timestamp + beacon interval + capability info
-    while (off + 2 <= body_len) {
-        unsigned char id  = body[off];
-        unsigned char len = body[off + 1];
-        if (off + 2 + len > body_len) break;  // IE overruns capture: stop
-        if (id == 48) {  // RSN IE (802.11i)
-            int mfpc = 0, mfpr = 0;
-            if (parse_rsn_capabilities(body + off + 2, len, &mfpc, &mfpr) == 0) {
-                g_intel[idx].pmf_capable  = mfpc;
-                g_intel[idx].pmf_required = mfpr;
-            }
-            g_intel[idx].rsn_seen = 1;
-        }
-        off += 2 + len;
-    }
-}
-
 // ======================== VERIFICATION THREAD ========================
 static void *verification_thread(void *arg) {
     (void)arg;
@@ -935,6 +963,14 @@ static void *verification_thread(void *arg) {
                 if (bidx >= 0) {
                     if (have_sig) { g_intel[bidx].rssi_dbm = sig_dbm; g_intel[bidx].rssi_valid = 1; }
                     parse_beacon_rsn(bidx, wlan + 24, wlan_len - 24);
+                    // Learn the target's channel passively from its DS-Param-Set
+                    // so --lock-channel can lock the right channel even when the
+                    // BSSID never showed up in the nmcli scan. Guarded by the
+                    // intel lock (held here); main reads g_target_channel.
+                    if (g_targeted && mac_equal(a3, g_target_bssid)) {
+                        int beacon_chan = parse_beacon_channel(wlan + 24, wlan_len - 24);
+                        if (beacon_chan > 0) g_target_channel = beacon_chan;
+                    }
                 }
             }
 
@@ -1249,6 +1285,16 @@ static void save_reg_domain(void) {
     pclose(fp);
 }
 
+// Read g_target_channel under the intel lock. The sniffer thread writes it
+// (passive DS-Param-Set learning) while holding g_intel_lock, so reads must take
+// the same lock to observe a consistent value. Returns the channel or 0.
+static int read_target_channel(void) {
+    pthread_mutex_lock(&g_intel_lock);
+    int ch = g_target_channel;
+    pthread_mutex_unlock(&g_intel_lock);
+    return ch;
+}
+
 // ======================== MAIN ========================
 int main(int argc, char *argv[]) {
     // --help/-h works without root so users can read usage freely.
@@ -1473,12 +1519,36 @@ int main(int argc, char *argv[]) {
     // Channel lock: with a single target, --lock-channel stops hopping and
     // stays on the target's channel for maximum useful pps. Hopping remains the
     // default whenever there is no single target.
+    //
+    // We must lock onto the *target's* channel, never g_channels[0]: locking the
+    // wrong channel makes every injected frame miss the target — the opposite of
+    // the intended effect. The channel may already be known (nmcli scan), but if
+    // not, give the verification/recon thread a short window to learn it
+    // passively from the target's beacon DS-Param-Set. If it still can't be
+    // resolved, refuse to lock and keep hopping (loudly warned).
     int locked = (g_lock_channel && g_targeted);
     int lock_chan = 0;
     if (locked) {
-        lock_chan = (g_target_channel > 0) ? g_target_channel : g_channels[0];
-        printf("\x1b[35m[!] CHANNEL LOCK: canale %d (no hopping)\x1b[0m\n", lock_chan);
-        logline("info", "event=channel_lock chan=%d", lock_chan);
+        if (read_target_channel() == 0 && g_verify) {
+            printf("\x1b[33m[*] Canale target sconosciuto: attendo un beacon "
+                   "(max 5s) per il lock...\x1b[0m\n");
+            for (int w = 0; w < 50 && running && read_target_channel() == 0; w++)
+                usleep(100000);  // 100ms * 50 = 5s
+        }
+        lock_chan = read_target_channel();
+        if (lock_chan > 0) {
+            printf("\x1b[35m[!] CHANNEL LOCK: canale %d (no hopping)\x1b[0m\n", lock_chan);
+            logline("info", "event=channel_lock chan=%d", lock_chan);
+        } else {
+            // Do NOT fall back to g_channels[0]: that would lock a likely-wrong
+            // channel. Keep hopping so the target is at least covered.
+            locked = 0;
+            fprintf(stderr,
+                "\x1b[31m[!] --lock-channel: canale del target non risolto "
+                "(nessun beacon, scansione mancata o SSID nascosto). "
+                "Mantengo il channel hopping.\x1b[0m\n");
+            logline("warn", "event=channel_lock_unresolved fallback=hopping");
+        }
     }
 
     int c_idx = 0;
